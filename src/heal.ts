@@ -1,17 +1,16 @@
 // Pure decision logic for the heal-zombie-cancels action.
 //
-// Background: `gt submit --stack` can fire two `pull_request.synchronize` webhooks per PR
-// (git push + Graphite's REST follow-up). With `cancel-in-progress: true`, one of the two
-// workflow runs at the same SHA gets killed within ~2s. Its cancelled checks can leave the
-// PR red even though the sibling passed. This action deletes the cancelled duplicate so only
-// the sibling's checks remain. A delete starts no new run, so unlike a rerun it can't join
-// the PR's concurrency group and cancel the sibling.
+// Reruns a cancelled first-attempt PR run when it has the strictly highest run_number among
+// same-workflow runs at its SHA. Graphite keeps the run with the highest run_number, so the
+// rerun is what it shows. See "Why rerun and not delete" in the README before changing this.
 
 import * as core from '@actions/core'
 import * as github from '@actions/github'
 
 export type WorkflowRunPayload = {
   id: number
+  run_number: number
+  check_suite_id: number
   name: string
   path: string
   run_attempt: number
@@ -20,13 +19,17 @@ export type WorkflowRunPayload = {
   head_sha: string
   created_at: string
   updated_at: string
+  pull_requests: Array<{ number: number }>
 }
 
 export type SiblingRun = {
   id: number
+  run_number: number
+  check_suite_id?: number
   path: string
   status: string | null
   conclusion: string | null
+  run_attempt?: number
   created_at: string
 }
 
@@ -37,7 +40,12 @@ export type HealOctokit = {
     head_sha: string
     per_page: number
   }) => Promise<{ data: { workflow_runs: SiblingRun[] } }>
-  deleteWorkflowRun: (args: { owner: string; repo: string; run_id: number }) => Promise<unknown>
+  getPullRequest: (args: {
+    owner: string
+    repo: string
+    pull_number: number
+  }) => Promise<{ data: { head: { sha: string } } }>
+  reRunWorkflow: (args: { owner: string; repo: string; run_id: number }) => Promise<unknown>
 }
 
 export type Logger = { info: (msg: string) => void }
@@ -48,12 +56,13 @@ export type HealOptions = {
   owner: string
   repo: string
   dryRun?: boolean
+  skipStaleShaCheck?: boolean
   log?: Logger
 }
 
 export type HealDecision =
   | { decision: 'skip'; reason: string }
-  | { decision: 'heal'; reason: string; runId: number; deleted: boolean }
+  | { decision: 'heal'; reason: string; runId: number; dispatched: boolean }
 
 const skip = (log: Logger, reason: string): HealDecision => {
   log.info('Decision: NO HEAL.')
@@ -71,12 +80,14 @@ const notAZombieReason = (self: WorkflowRunPayload): string | undefined => {
 }
 
 export const heal = async (opts: HealOptions): Promise<HealDecision> => {
-  const { octokit, payload: self, owner, repo, dryRun = false } = opts
+  const { octokit, payload: self, owner, repo, dryRun = false, skipStaleShaCheck = false } = opts
   const log = opts.log ?? { info: () => {} }
 
   log.info('=== Zombie-cancel heal evaluating ===')
   log.info(`workflow         = ${self.name} (path=${self.path})`)
   log.info(`self.run_id      = ${self.id}`)
+  log.info(`self.run_number  = ${self.run_number}`)
+  log.info(`self.check_suite = ${self.check_suite_id}`)
   log.info(`self.run_attempt = ${self.run_attempt}`)
   log.info(`self.conclusion  = ${self.conclusion}`)
   log.info(`self.event       = ${self.event}`)
@@ -101,8 +112,9 @@ export const heal = async (opts: HealOptions): Promise<HealDecision> => {
   log.info(`Siblings with same workflow path (${self.path}): ${siblings.length}`)
   siblings.forEach((s) => {
     log.info(
-      `  sibling run_id=${s.id} status=${s.status} ` +
-        `conclusion=${s.conclusion ?? 'null'} created_at=${s.created_at}`,
+      `  sibling run_id=${s.id} run_number=${s.run_number} check_suite=${s.check_suite_id} ` +
+        `status=${s.status} conclusion=${s.conclusion ?? 'null'} attempt=${s.run_attempt} ` +
+        `created_at=${s.created_at}`,
     )
   })
 
@@ -110,28 +122,51 @@ export const heal = async (opts: HealOptions): Promise<HealDecision> => {
     return skip(log, 'no sibling with same workflow path found at this SHA')
   }
 
-  // Deleting erases the run's logs, so a run goes only when a live duplicate covers its SHA.
-  const live = siblings.find((r) => r.conclusion !== 'cancelled')
-  if (!live) {
-    return skip(log, 'every run at this SHA is cancelled; a newer push superseded it')
+  // A rerun joins the PR's concurrency group and cancels the twin, so only the highest
+  // run_number (the one Graphite shows) may be rerun. Any other run would cancel the one shown.
+  const higher = siblings.find((r) => r.run_number >= self.run_number)
+  if (higher) {
+    return skip(
+      log,
+      `self does not have the highest run_number (sibling run_id=${higher.id} has ${higher.run_number}, self has ${self.run_number})`,
+    )
+  }
+
+  const pr = self.pull_requests[0]
+  if (!pr) return skip(log, 'workflow_run payload has no associated PR')
+
+  if (!skipStaleShaCheck) {
+    const { data: currentPr } = await octokit.getPullRequest({
+      owner,
+      repo,
+      pull_number: pr.number,
+    })
+
+    if (currentPr.head.sha !== self.head_sha) {
+      return skip(
+        log,
+        `PR #${pr.number} head has advanced to ${currentPr.head.sha}; self.head_sha=${self.head_sha} is stale. ` +
+          "Rerunning would enter the PR's concurrency group and cancel the current SHA's runs",
+      )
+    }
   }
 
   const reason =
-    `sibling run_id=${live.id} (status=${live.status}, conclusion=${live.conclusion ?? 'null'}) ` +
-    `covers head_sha=${self.head_sha}. Deleting the cancelled duplicate.`
+    `self.run_number=${self.run_number} is the highest among ${siblings.length} sibling(s) ` +
+    `at head_sha=${self.head_sha}. PR #${pr.number} head is still that SHA. Rerunning self.`
   log.info('Decision: HEAL.')
   log.info(`Reasoning: ${reason}`)
 
   if (dryRun) {
-    log.info('dry-run=true; skipping deleteWorkflowRun.')
-    return { decision: 'heal', reason, runId: self.id, deleted: false }
+    log.info('dry-run=true; skipping reRunWorkflow dispatch.')
+    return { decision: 'heal', reason, runId: self.id, dispatched: false }
   }
 
-  log.info(`Deleting run_id=${self.id}`)
-  await octokit.deleteWorkflowRun({ owner, repo, run_id: self.id })
-  log.info('Deleted. Its cancelled checks no longer count toward the PR status.')
+  log.info(`Dispatching rerun of run_id=${self.id}`)
+  await octokit.reRunWorkflow({ owner, repo, run_id: self.id })
+  log.info(`Rerun dispatched. Attempt 2 will run against head_sha=${self.head_sha}.`)
 
-  return { decision: 'heal', reason, runId: self.id, deleted: true }
+  return { decision: 'heal', reason, runId: self.id, dispatched: true }
 }
 
 // Action entrypoint: reads inputs from the GitHub Actions runtime, builds the
@@ -154,11 +189,13 @@ export const runHealAction = async (): Promise<void> => {
 
     const token = core.getInput('token', { required: true })
     const dryRun = core.getBooleanInput('dry-run')
+    const skipStaleShaCheck = core.getBooleanInput('skip-stale-sha-check')
 
     const rest = github.getOctokit(token).rest
     const octokit: HealOctokit = {
       listWorkflowRunsForRepo: (args) => rest.actions.listWorkflowRunsForRepo(args),
-      deleteWorkflowRun: (args) => rest.actions.deleteWorkflowRun(args),
+      getPullRequest: (args) => rest.pulls.get(args),
+      reRunWorkflow: (args) => rest.actions.reRunWorkflow(args),
     }
 
     const result = await heal({
@@ -167,14 +204,15 @@ export const runHealAction = async (): Promise<void> => {
       owner: github.context.repo.owner,
       repo: github.context.repo.repo,
       dryRun,
+      skipStaleShaCheck,
       log: { info: (msg) => core.info(msg) },
     })
 
     core.setOutput('decision', result.decision)
     core.setOutput('reason', result.reason)
     if (result.decision === 'heal') {
-      core.setOutput('deleted_run_id', String(result.runId))
-      core.setOutput('deleted', String(result.deleted))
+      core.setOutput('rerun_run_id', String(result.runId))
+      core.setOutput('dispatched', String(result.dispatched))
     }
   } catch (err) {
     core.setFailed(err instanceof Error ? err.message : String(err))
