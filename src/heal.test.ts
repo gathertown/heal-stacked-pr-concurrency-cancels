@@ -216,6 +216,39 @@ describe('heal', () => {
     expect(octokit.getPullRequest).not.toHaveBeenCalled()
   })
 
+  it('skips when someone reran the run while this job waited for a runner', async () => {
+    const payload = makePayload()
+    const octokit = makeOctokit([
+      makeSibling({ id: payload.id, run_number: payload.run_number, run_attempt: 2 }),
+      makeSibling({ conclusion: 'cancelled' }),
+    ])
+
+    const result = await heal({ ...baseArgs, octokit, payload })
+
+    expect(result.reason).toMatch(/now on attempt 2/)
+    expect(octokit.reRunWorkflow).not.toHaveBeenCalled()
+  })
+
+  it('skips when GitHub says the run started another attempt after the attempt check', async () => {
+    const payload = makePayload()
+    const octokit = makeOctokit([makeSibling()], {
+      reRunWorkflow: jest.fn().mockRejectedValue(new Error('This workflow is already running')),
+    })
+
+    const result = await heal({ ...baseArgs, octokit, payload })
+
+    expect(result.reason).toMatch(/started another attempt/)
+  })
+
+  it('throws other rerun errors', async () => {
+    const payload = makePayload()
+    const octokit = makeOctokit([makeSibling()], {
+      reRunWorkflow: jest.fn().mockRejectedValue(new Error('Resource not accessible')),
+    })
+
+    await expect(heal({ ...baseArgs, octokit, payload })).rejects.toThrow('Resource not accessible')
+  })
+
   it('ignores siblings on a different workflow path', async () => {
     const payload = makePayload()
     const octokit = makeOctokit([makeSibling({ path: '.github/workflows/other.yml' })])
