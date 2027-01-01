@@ -22,7 +22,7 @@ The cancelled run stays attached to the PR. GitHub and Graphite can both show it
 
 It runs on `workflow_run: completed` for the workflows you nominate. It reruns the cancelled run only when all of these hold:
 
-- The run is cancelled, is the first attempt, and came from a `pull_request` event.
+- The run is cancelled, is the first attempt, and came from a `pull_request` event. The action re-reads the attempt before it reruns, since someone can rerun the run while the heal job waits for a runner.
 - At least one other run of the same workflow (same `path`) exists at the same `head_sha`.
 - The cancelled run has the strictly highest `run_number` of those runs.
 - The PR head is still that SHA. `skip-stale-sha-check` turns this off.
@@ -57,6 +57,7 @@ Don't switch to deleting again. v2 did, and it broke Graphite.
 | v1.0.3  | Reran only the cancelled run with the highest `check_suite_id`, so three runs at one SHA no longer got several reruns that cancelled each other ([#2](https://github.com/gathertown/heal-stacked-pr-concurrency-cancels/pull/2)).                        |
 | v2.0.0  | Deleted the cancelled run instead of rerunning it ([#3](https://github.com/gathertown/heal-stacked-pr-concurrency-cancels/pull/3)). The reasoning was wrong, since cancelling the twin is the intended effect, and Graphite never learns about a delete. |
 | v3.0.0  | Reruns again, and picks the run by highest `run_number`, which is what Graphite compares ([#4](https://github.com/gathertown/heal-stacked-pr-concurrency-cancels/pull/4)).                                                                               |
+| v3.0.1  | Skips a run that someone reran while the heal job waited for a runner. Rerunning it again failed the job with "already running" ([#5](https://github.com/gathertown/heal-stacked-pr-concurrency-cancels/pull/5)).                                        |
 
 ## Setup
 

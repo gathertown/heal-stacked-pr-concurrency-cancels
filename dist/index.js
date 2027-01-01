@@ -31623,6 +31623,8 @@ const notAZombieReason = (self) => {
         return `run was triggered by ${self.event}, not pull_request`;
     return undefined;
 };
+// GitHub refuses a rerun of a run that has an attempt going, with a 403 and this message.
+const isAlreadyRunning = (err) => err instanceof Error && err.message.includes('This workflow is already running');
 const heal = async (opts) => {
     const { octokit, payload: self, owner, repo, dryRun = false, skipStaleShaCheck = false } = opts;
     const log = opts.log ?? { info: () => { } };
@@ -31647,6 +31649,12 @@ const heal = async (opts) => {
         per_page: 100,
     });
     log.info(`Found ${workflow_runs.length} workflow run(s) at head_sha=${self.head_sha}`);
+    // The payload's run_attempt is from when the run finished. Someone can rerun it while this job
+    // waits for a runner. A second rerun would then fail or start a third attempt.
+    const currentAttempt = workflow_runs.find((r) => r.id === self.id)?.run_attempt ?? self.run_attempt;
+    if (currentAttempt !== self.run_attempt) {
+        return skip(log, `run is now on attempt ${currentAttempt}, so someone already reran it`);
+    }
     const siblings = workflow_runs.filter((r) => r.id !== self.id && r.path === self.path);
     log.info(`Siblings with same workflow path (${self.path}): ${siblings.length}`);
     siblings.forEach((s) => {
@@ -31686,7 +31694,14 @@ const heal = async (opts) => {
         return { decision: 'heal', reason, runId: self.id, dispatched: false };
     }
     log.info(`Dispatching rerun of run_id=${self.id}`);
-    await octokit.reRunWorkflow({ owner, repo, run_id: self.id });
+    try {
+        await octokit.reRunWorkflow({ owner, repo, run_id: self.id });
+    }
+    catch (err) {
+        if (!isAlreadyRunning(err))
+            throw err;
+        return skip(log, `run_id=${self.id} started another attempt after the attempt check`);
+    }
     log.info(`Rerun dispatched. Attempt 2 will run against head_sha=${self.head_sha}.`);
     return { decision: 'heal', reason, runId: self.id, dispatched: true };
 };
