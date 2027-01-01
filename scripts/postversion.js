@@ -17,6 +17,11 @@ if (branch !== 'main') {
 }
 
 console.log(`\n  Pushing main and v${version} to origin...`)
-execSync(`git push origin main "v${version}"`, { stdio: 'inherit' })
+// Socket Firewall proxies everything yarn runs, and git fails its certificate check. NO_PROXY also
+// matches subdomains, so it's set on this push alone and installs from codeload.github.com stay proxied.
+execSync(`git push origin main "v${version}"`, {
+  stdio: 'inherit',
+  env: { ...process.env, NO_PROXY: 'github.com' },
+})
 
 console.log(`\n  Released v${version}. CI will move v${major} once test + dist-fresh pass.\n`)
